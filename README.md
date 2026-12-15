@@ -52,4 +52,9 @@ A javított változat a MOES ZM-3P63M háromfázisú fogyasztásmérőhöz kész
 - [HomeBrainz product page and original download](https://www.homebrainz.shop/en/p/moes-zm-3p63m-zigbee-three-phase-energy-meter-63a) supplied the original `moes_ts0601_3ph_meter.py.zip`.
 - [Zigbee2MQTT discussion #32948](https://github.com/Koenkk/zigbee2mqtt/issues/32948) documents the segmented transfer protocol. The [ZM7LT3 converter in moes.ts](https://github.com/Koenkk/zigbee-herdsman-converters/blob/master/src/devices/moes.ts) provided the protocol and datapoint mapping reference. The Python file includes the upstream MIT notice for those portions.
 
+### V2 contributors
+
+- [sclgroup](https://github.com/sclgroup) specified the changes, supplied device logs and tested V2 on a physical MOES ZM-3P63M in Home Assistant.
+- OpenAI ChatGPT (Codex) helped port the segmented Zigbee report handling to Python, implement the additional datapoint mappings, route DP49 to the standard AC frequency sensor, label the phases L1–L3 and write the documentation.
+
 Maintained by [sclgroup](https://github.com/sclgroup) as an independent community modification.
