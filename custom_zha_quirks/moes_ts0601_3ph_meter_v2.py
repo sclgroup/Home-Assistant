@@ -1,5 +1,5 @@
 # MOES ZM-3P63M | Home Assistant ZHA | corrected community version by sclgroup
-# V2 developed with OpenAI ChatGPT (Codex) assistance on segmented reports,
+# v2.2 developed with OpenAI ChatGPT (Codex) assistance on segmented reports,
 # Tuya datapoint mappings, AC frequency and L1-L3 sensor labels.
 # Requirements, device logs and hardware testing by sclgroup.
 # Original ZHA quirk by rosicenko:
@@ -32,7 +32,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Moes 3-phase power meter (TS0601 _TZE284_cf4b5ktf) - ZHA quirk v2 (L1/L2/L3)."""
+"""Moes 3-phase power meter (TS0601 _TZE284_cf4b5ktf) - ZHA quirk v2.2 (read-only diagnostics)."""
 
 from zigpy import types as t
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
@@ -44,7 +44,8 @@ import time
 import logging
 from typing import Final
 
-from zigpy.zcl import BaseCommandDefs, foundation
+from zigpy.zcl import BaseCommandDefs, ClusterType, foundation
+from zigpy.zcl.clusters.general import Ota
 from zhaquirks.tuya import TuyaCommand
 try:
     from zhaquirks.clusters import CustomCluster
@@ -251,6 +252,51 @@ def _phase_mappings(suffix: str, key_idx: int):
     ]
 
 
+# DP10 is a meter-wide bit mask. It contains no phase identity.
+def _alarm_text(value):
+    mask = int(value)
+    if not mask:
+        return "Normal"
+    labels = [
+        label for bit, label in (
+            (0x01, "Overcurrent"),
+            (0x04, "Overvoltage"),
+            (0x08, "Undervoltage"),
+        ) if mask & bit
+    ]
+    extra = mask & ~0x0D
+    if extra:
+        labels.append(f"Unknown bits 0x{extra:02X}")
+    return " + ".join(labels)
+
+
+# DP17 consists of four-byte records: ID, flag, big-endian uint16.
+# Ignore the flag for display. Never infer defaults or write settings.
+def _threshold_reader(record_id):
+    def read(raw):
+        if not isinstance(raw, (bytes, bytearray, list, tuple)):
+            return None
+        try:
+            frame = bytes(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not frame or len(frame) % 4:
+            return None
+        for offset in range(len(frame) - 4, -1, -4):
+            if frame[offset] == record_id:
+                return int.from_bytes(frame[offset + 2:offset + 4], "big")
+        return None
+
+    return read
+
+
+def _installed_version(value):
+    # Same representation as ZHA's FirmwareUpdateEntity._get_cluster_version.
+    if value is None or int(value) == 0xFFFFFFFF:
+        return None
+    return f"0x{int(value):08x}"
+
+
 _meter = (
     TuyaQuirkBuilder("_TZE284_cf4b5ktf", "TS0601")
     .tuya_enchantment(data_query_spell=True)
@@ -282,8 +328,42 @@ _meter = (
         type=t.uint32_t,
         converter=lambda x: int(x),
         entity_type=EntityType.DIAGNOSTIC,
-        translation_key="alarm_status",
-        fallback_name="Alarm status (bitmap)",
+        translation_key="moes_alarm_code",
+        fallback_name="Alarm code",
+    )
+    # Reuse the V2 numeric attribute for a distinct text entity.
+    .sensor(
+        cluster_id=0xEF00,
+        attribute_name="alarm_status",
+        unique_id_suffix="moes_alarm_description",
+        attribute_converter=_alarm_text,
+        entity_type=EntityType.DIAGNOSTIC,
+        translation_key="moes_alarm_description",
+        fallback_name="Alarm description",
+    )
+    .tuya_dp_attribute(
+        dp_id=17,
+        attribute_name="moes_alarm_settings",
+        type=t.LVBytes,
+        access=foundation.ZCLAttributeAccess.Read | foundation.ZCLAttributeAccess.Report,
+    )
+    .sensor(
+        cluster_id=Ota.cluster_id,
+        cluster_type=ClusterType.Client,
+        attribute_name="current_file_version",
+        unique_id_suffix="moes_installed_firmware",
+        attribute_converter=_installed_version,
+        entity_type=EntityType.DIAGNOSTIC,
+        translation_key="moes_installed_firmware",
+        fallback_name="Installed firmware",
+    )
+    .change_entity_metadata(
+        endpoint_id=1,
+        cluster_id=Ota.cluster_id,
+        cluster_type=ClusterType.Client,
+        function=lambda entity: getattr(entity, "PLATFORM", None) == "update",
+        new_translation_key="moes_firmware_update",
+        new_fallback_name="Firmware update",
     )
     .tuya_dp(
         dp_id=49,
@@ -352,5 +432,24 @@ for _line, _suffix in (("L1", ""), ("L2", "_ph_b"), ("L3", "_ph_c")):
             new_translation_key=f"moes_{_attr}_{_line.lower()}",
             new_fallback_name=f"{_label} {_line}",
         )
+
+# Each converter derives a separate read-only sensor from the same raw report.
+for _record, _key, _title, _unit, _device_class in (
+    (1, "over_current", "Overcurrent threshold", "A", SensorDeviceClass.CURRENT),
+    (3, "over_voltage", "Overvoltage threshold", "V", SensorDeviceClass.VOLTAGE),
+    (4, "under_voltage", "Undervoltage threshold", "V", SensorDeviceClass.VOLTAGE),
+):
+    _meter.sensor(
+        cluster_id=0xEF00,
+        attribute_name="moes_alarm_settings",
+        unique_id_suffix=f"moes_{_key}_threshold",
+        attribute_converter=_threshold_reader(_record),
+        device_class=_device_class,
+        unit=_unit,
+        suggested_display_precision=0,
+        entity_type=EntityType.DIAGNOSTIC,
+        translation_key=f"moes_{_key}_threshold",
+        fallback_name=_title,
+    )
 
 _meter.add_to_registry()
