@@ -1,4 +1,7 @@
 # MOES ZM-3P63M | Home Assistant ZHA | corrected community version by sclgroup
+# V2 developed with OpenAI ChatGPT (Codex) assistance on segmented reports,
+# Tuya datapoint mappings, AC frequency and L1-L3 sensor labels.
+# Requirements, device logs and hardware testing by sclgroup.
 # Original ZHA quirk by rosicenko:
 # https://github.com/zigpy/zha-device-handlers/issues/5117#issuecomment-6196655057
 # Distributed by HomeBrainz as moes_ts0601_3ph_meter.py:
