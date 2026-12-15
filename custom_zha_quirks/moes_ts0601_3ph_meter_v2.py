@@ -1,5 +1,5 @@
 # MOES ZM-3P63M | Home Assistant ZHA | corrected community version by sclgroup
-# v2.2 developed with OpenAI ChatGPT (Codex) assistance on segmented reports,
+# v2.3 developed with OpenAI ChatGPT (Codex) assistance on segmented reports,
 # Tuya datapoint mappings, AC frequency and L1-L3 sensor labels.
 # Requirements, device logs and hardware testing by sclgroup.
 # Original ZHA quirk by rosicenko:
@@ -32,7 +32,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Moes 3-phase power meter (TS0601 _TZE284_cf4b5ktf) - ZHA quirk v2.2 (read-only diagnostics)."""
+"""Moes 3-phase power meter (TS0601 _TZE284_cf4b5ktf) - ZHA quirk v2.3 (rate-limited diagnostics)."""
 
 from zigpy import types as t
 from zigpy.zcl.clusters.homeautomation import ElectricalMeasurement
@@ -40,6 +40,12 @@ from zigpy.zcl.clusters.smartenergy import Metering
 
 from zhaquirks.tuya import DPToAttributeMapping, TuyaLocalCluster
 from zhaquirks.tuya.builder import TuyaQuirkBuilder
+import asyncio
+from collections import deque
+from datetime import datetime, timezone
+from functools import lru_cache
+from zhaquirks.tuya import TuyaData, TuyaDatapointData, TuyaDPType
+from zhaquirks.tuya.mcu import TuyaMCUCluster
 import time
 import logging
 from typing import Final
@@ -59,12 +65,195 @@ _LOG = logging.getLogger(__name__)
 
 # Protocol reference: Koenkk/zigbee-herdsman-converters src/devices/moes.ts
 # (moesMeterSegments, ZM7LT3), zigbee2mqtt issue 32948.
-# Only receive meter reports. No threshold writes or energy resets.
+# Threshold edits and manual refresh requests are handled by the controls cluster.
 _START = dict(seq=t.uint16_t, length=t.uint32_t, unk1=t.uint32_t,
               clusterid=t.uint16_t, unk2=t.uint8_t, cmd=t.uint8_t, unk3=t.uint16_t)
 _PART = dict(zero=t.uint8_t, seq=t.uint16_t, position=t.uint32_t,
              msgpart=t.LVBytes, msgpartcrc=t.uint8_t)
 _END = dict(seq=t.uint16_t, zero=t.uint16_t)
+
+
+# v2.3: local controls and session diagnostics.
+_LIMITS = {
+    "over_current_limit": (1, 1, 63, "A", "Overcurrent threshold"),
+    "over_voltage_limit": (3, 230, 300, "V", "Overvoltage threshold"),
+    "under_voltage_limit": (4, 90, 190, "V", "Undervoltage threshold"),
+}
+
+
+def _offsets(raw):
+    if not raw or len(raw) % 4 or len(raw) > 255:
+        raise ValueError("Incomplete DP17 report")
+    offsets = {}
+    for record, low, high, _, _ in _LIMITS.values():
+        hits = [i for i in range(0, len(raw), 4) if raw[i] == record]
+        if len(hits) != 1:
+            raise ValueError(f"Missing or duplicate DP17 record {record}")
+        pos = hits[0] + 2
+        if not low <= int.from_bytes(raw[pos:pos+2], "big") <= high:
+            raise ValueError(f"Unexpected DP17 record {record}")
+        offsets[record] = pos
+    return offsets
+
+
+def _patch_limit(raw, key, value):
+    record, low, high, _, _ = _LIMITS[key]
+    if int(value) != value or not low <= value <= high:
+        raise ValueError(f"Expected whole number in {low}..{high}")
+    pos = _offsets(raw)[record]
+    return raw[:pos] + int(value).to_bytes(2, "big") + raw[pos+2:]
+
+
+class MeterControls(TuyaLocalCluster):
+    """Local only. Send only DP17 edits and DP44 refresh requests."""
+
+    cluster_id = 0xFC43
+    ep_attribute = "moes_controls"
+    name = "MOES meter controls"
+
+    class AttributeDefs(foundation.BaseAttributeDefs):
+        over_current_limit: Final = foundation.ZCLAttributeDef(id=1, type=t.uint16_t, access="rw")
+        over_voltage_limit: Final = foundation.ZCLAttributeDef(id=3, type=t.uint16_t, access="rw")
+        under_voltage_limit: Final = foundation.ZCLAttributeDef(id=4, type=t.uint16_t, access="rw")
+        refresh_meter: Final = foundation.ZCLAttributeDef(id=44, type=t.uint8_t, access="w")
+        reports: Final = foundation.ZCLAttributeDef(id=100, type=t.uint32_t, access="r")
+        interval: Final = foundation.ZCLAttributeDef(id=101, type=t.uint32_t, access="r")
+        last_report: Final = foundation.ZCLAttributeDef(id=102, type=t.CharacterString, access="r")
+        invalid_packets: Final = foundation.ZCLAttributeDef(id=103, type=t.uint32_t, access="r")
+        checksum_errors: Final = foundation.ZCLAttributeDef(id=104, type=t.uint32_t, access="r")
+        timeouts: Final = foundation.ZCLAttributeDef(id=105, type=t.uint32_t, access="r")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._settings = None
+        self._edit_lock = asyncio.Lock()
+        self._confirmation = None
+        self._report_times = deque(maxlen=10)
+        self._last_received_utc = None
+        self._next_diagnostics = 0.0
+        self._diagnostics_timer = None
+        self._counts = dict(reports=0, invalid_packets=0, checksum_errors=0, timeouts=0)
+
+    def count_event(self, key):
+        self._counts[key] += 1
+        self.update_attribute(key, self._counts[key])
+
+    _DIAGNOSTIC_PERIOD = 60.0
+
+    def measurement(self):
+        """Count all reports, publishing the first immediately and coalescing bursts."""
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        first = not self._report_times
+        self._report_times.append(now)
+        self._last_received_utc = datetime.now(timezone.utc)
+        self._counts["reports"] += 1
+        if first:
+            for name in ("invalid_packets", "checksum_errors", "timeouts"):
+                self.update_attribute(name, self._counts[name])
+        if self._diagnostics_timer is not None:
+            return
+        if now >= self._next_diagnostics:
+            self._publish_diagnostics()
+        else:
+            # One trailing callback publishes even the last report before silence.
+            self._diagnostics_timer = loop.call_at(
+                self._next_diagnostics, self._publish_diagnostics
+            )
+
+    def _publish_diagnostics(self):
+        """No recurring timer or Zigbee polling. Keep the actual reception time."""
+        self._diagnostics_timer = None
+        self._next_diagnostics = asyncio.get_running_loop().time() + self._DIAGNOSTIC_PERIOD
+        self.update_attribute("reports", self._counts["reports"])
+        self.update_attribute(
+            "last_report", self._last_received_utc.isoformat(timespec="seconds")
+        )
+        times = self._report_times
+        if len(times) >= 2:
+            # Ten reports span nine intervals. During warm-up use available pairs.
+            mean_ms = round(1000 * (times[-1] - times[0]) / (len(times) - 1))
+            self.update_attribute("interval", min(mean_ms, 0xFFFFFFFE))
+
+    def receive_settings(self, raw):
+        self._settings = None
+        try:
+            raw = bytes(raw)
+            offsets = _offsets(raw)
+        except (TypeError, ValueError, OverflowError) as err:
+            _LOG.warning("MOES threshold editing blocked: %s", err)
+            return
+        self._settings = raw
+        for key, (record, *_) in _LIMITS.items():
+            pos = offsets[record]
+            self.update_attribute(key, int.from_bytes(raw[pos:pos+2], "big"))
+        if self._confirmation is not None and not self._confirmation.done():
+            self._confirmation.set_result(raw)
+
+    async def _send_dp(self, dp, data):
+        mcu = self.endpoint.in_clusters[0xEF00]
+        command = TuyaCommand(
+            status=0, tsn=self.endpoint.device.application.get_sequence(),
+            datapoints=[TuyaDatapointData(dp=dp, data=data)],
+        )
+        await mcu.command(mcu.mcu_write_command, command, expect_reply=False)
+
+    async def _read_settings(self):
+        mcu = self.endpoint.in_clusters[0xEF00]
+        self._confirmation = asyncio.get_running_loop().create_future()
+        try:
+            await mcu.command(0x03, expect_reply=False)
+            return await asyncio.wait_for(self._confirmation, timeout=12)
+        finally:
+            self._confirmation = None
+
+    async def write_attributes(self, attributes, *args, **kwargs):
+        ok = [[foundation.WriteAttributesStatusRecord(status=foundation.Status.SUCCESS)]]
+        if len(attributes) != 1:
+            raise ValueError("Change only one threshold at a time")
+        attr, value = next(iter(attributes.items()))
+        key = self.find_attribute(attr).name
+        async with self._edit_lock:
+            if key == "refresh_meter" and value == 1:
+                data = TuyaData()
+                data.dp_type = TuyaDPType.ENUM
+                data.raw = bytes([1])
+                await self._send_dp(44, data)
+                return ok
+            if key not in _LIMITS or self._settings is None:
+                raise ValueError("Wait for a complete DP17 report")
+            # Refuse stale writes. Query the meter again before each edit.
+            before = await self._read_settings()
+            if before != self._settings:
+                raise ValueError("DP17 changed during read")
+            patched = _patch_limit(before, key, value)
+            if patched != before:
+                data = TuyaData()
+                data.dp_type = TuyaDPType.RAW
+                data.raw = patched
+                self._settings = None
+                await self._send_dp(17, data)
+                after = await self._read_settings()
+                if after != patched:
+                    raise ValueError("DP17 readback differs. Check the reported thresholds")
+        return ok
+
+
+class MeterMCU(TuyaMCUCluster):
+    def _dp_2_attr_update(self, datapoint):
+        super()._dp_2_attr_update(datapoint)
+        if datapoint.dp == 17:
+            self.endpoint.moes_controls.receive_settings(datapoint.data.payload)
+
+    def handle_get_data(self, command):
+        result = super().handle_get_data(command)
+        if any(dp.dp in (6, 7, 8, 9, 49) for dp in command.datapoints):
+            self.endpoint.moes_controls.measurement()
+        return result
+
+    handle_active_status_report = handle_get_data
+    handle_active_status_report_alt = handle_get_data
+    handle_set_data_response = handle_get_data
 
 
 class MeterSegments(CustomCluster):
@@ -117,6 +306,7 @@ class MeterSegments(CustomCluster):
         for key, (started, _, _) in list(pending.items()):
             if now - started > 60:
                 pending.pop(key)
+                self.endpoint.moes_controls.count_event("timeouts")
         if cmd == 5:
             pending.pop(seq, None)
             return
@@ -139,6 +329,9 @@ class MeterSegments(CustomCluster):
         if (args.position != len(buf) or not part or len(buf) + len(part) > size
                 or (sum(part) & 255) != args.msgpartcrc):
             pending.pop(seq)
+            self.endpoint.moes_controls.count_event("invalid_packets")
+            if (sum(part) & 255) != args.msgpartcrc:
+                self.endpoint.moes_controls.count_event("checksum_errors")
             _LOG.warning("Moes ED00 invalid fragment, sequence %d", seq)
             return
         buf.extend(part)
@@ -162,6 +355,7 @@ class MeterSegments(CustomCluster):
             if rest:
                 raise ValueError("Unexpected trailing bytes")
         except (ValueError, TypeError, IndexError) as err:
+            self.endpoint.moes_controls.count_event("invalid_packets")
             _LOG.warning("Moes ED00 decode failed: %s", err)
             return
         _LOG.debug("Moes ED00 received DPs %s", [int(d.dp) for d in report.datapoints])
@@ -179,7 +373,11 @@ def _u16(v: int) -> int:
 
 def _phase(raw) -> dict:
     """Decode 18-byte phase frame (DP6/7/8)."""
-    b = bytes(raw)
+    return _decode_phase(bytes(raw))
+
+
+@lru_cache(maxsize=12)
+def _decode_phase(b):
     if len(b) != 18 or b[0] != 0x02 or b[1] != 0x0F:
         raise ValueError(f"Unexpected phase frame: {b.hex()}")
     u24 = lambda o: (b[o] << 16) | (b[o + 1] << 8) | b[o + 2]
@@ -217,8 +415,8 @@ class TuyaElectricalMeasurement(ElectricalMeasurement, TuyaLocalCluster):
             mcu = self.endpoint.device.endpoints[1].tuya_manufacturer
             try:
                 await mcu.command(0x03, expect_reply=False)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:
+                _LOG.debug("MOES query failed", exc_info=True)
         return await super().read_attributes(attributes, *args, **kwargs)
 
 
@@ -271,7 +469,7 @@ def _alarm_text(value):
 
 
 # DP17 consists of four-byte records: ID, flag, big-endian uint16.
-# Ignore the flag for display. Never infer defaults or write settings.
+# Ignore the flag for display. The read-only sensors never infer defaults.
 def _threshold_reader(record_id):
     def read(raw):
         if not isinstance(raw, (bytes, bytearray, list, tuple)):
@@ -301,6 +499,7 @@ _meter = (
     TuyaQuirkBuilder("_TZE284_cf4b5ktf", "TS0601")
     .tuya_enchantment(data_query_spell=True)
     .replaces(MeterSegments)
+    .adds(MeterControls)
     .adds(TuyaElectricalMeasurement)
     .adds(TuyaMetering)
     # Total energy: DP1, 0.01 kWh -> Wh
@@ -452,4 +651,58 @@ for _record, _key, _title, _unit, _device_class in (
         fallback_name=_title,
     )
 
-_meter.add_to_registry()
+for _key, (_, _low, _high, _unit, _title) in _LIMITS.items():
+    _meter.number(
+        attribute_name=_key, cluster_id=MeterControls.cluster_id,
+        min_value=_low, max_value=_high, step=1, mode="box", unit=_unit,
+        entity_type=EntityType.CONFIG, attribute_initialized_from_cache=False,
+        translation_key=f"moes_set_{_key}", fallback_name=f"Set {_title.lower()}",
+    )
+
+_meter.write_attr_button(
+    attribute_name="refresh_meter", attribute_value=1,
+    cluster_id=MeterControls.cluster_id, entity_type=EntityType.STANDARD,
+    translation_key="moes_refresh", fallback_name="Refresh measurements",
+)
+
+for _key, _title, _unit in (
+    ("reports", "Measurement reports", None),
+    ("last_report", "Last measurement (UTC)", None),
+    ("interval", "Reporting interval", "ms"),
+    ("invalid_packets", "Invalid ED00 packets", None),
+    ("checksum_errors", "ED00 checksum errors", None),
+    ("timeouts", "ED00 timeouts", None),
+):
+    _meter.sensor(
+        attribute_name=_key, cluster_id=MeterControls.cluster_id,
+        suggested_display_precision=0, unit=_unit, entity_type=EntityType.DIAGNOSTIC,
+        attribute_initialized_from_cache=False,
+        translation_key=f"moes_{_key}", fallback_name=_title,
+    )
+
+for _line, _suffix in (("L1", ""), ("L2", "_ph_b"), ("L3", "_ph_c")):
+    for _attr, _label, _unit, _dc in (
+        ("reactive_power", "Reactive power", "var", SensorDeviceClass.REACTIVE_POWER),
+        ("apparent_power", "Apparent power", "VA", SensorDeviceClass.APPARENT_POWER),
+    ):
+        _target = _attr + _suffix
+        if _target == "apparent_power":
+            continue  # L1 already has a native entity
+        _meter.sensor(
+            cluster_id=ElectricalMeasurement.cluster_id, attribute_name=_target,
+            unique_id_suffix=f"moes_{_target}", unit=_unit, device_class=_dc,
+            state_class=SensorStateClass.MEASUREMENT, suggested_display_precision=0,
+            translation_key=f"moes_{_target}", fallback_name=f"{_label} {_line}",
+        )
+
+for _cluster, _key, _title in (
+    (ElectricalMeasurement, "apparent_power", "Apparent power L1"),
+    (Metering, "current_summ_delivered", "Imported energy"),
+    (Metering, "instantaneous_demand", "Total active power"),
+):
+    _meter.change_entity_metadata(
+        endpoint_id=1, cluster_id=_cluster.cluster_id, function=_matches_attribute(_key),
+        new_translation_key=f"moes_{_key}", new_fallback_name=_title,
+    )
+
+_meter.add_to_registry(replacement_cluster=MeterMCU)
