@@ -1,6 +1,6 @@
 # Home Assistant
 
-## MOES ZM-3P63M · ZHA quirk v2.2
+## MOES ZM-3P63M · ZHA quirk v2.3
 
 [Download Python file](https://raw.githubusercontent.com/sclgroup/Home-Assistant/main/custom_zha_quirks/moes_ts0601_3ph_meter_v2.py) · [View source](custom_zha_quirks/moes_ts0601_3ph_meter_v2.py) · [Magyar telepítési útmutató](#telepítés)
 
@@ -13,9 +13,13 @@ Check **Manage Zigbee device → Signature** before installing. Both identifiers
 | Manufacturer | `_TZE284_cf4b5ktf` |
 | Model | `TS0601` |
 
-### New in v2.2
+### New in v2.3
 
-The **Diagnostic** section now shows the meter's reported settings. This version only reads thresholds. It never writes DP17.
+- **Configuration** lets you edit one alarm threshold at a time. The supported ranges are 1–63 A for overcurrent, 230–300 V for overvoltage and 90–190 V for undervoltage. Wait for a complete DP17 report before editing. The quirk reads the settings before writing, preserves the other fields and checks the result. If a request times out, check the reported values before retrying.
+- **Refresh measurements** requests a new report via DP44. Per-phase reactive and apparent power are available for L1, L2 and L3.
+- **Last measurement (UTC)** shows the reception time. **Measurement reports** counts reports for this session. **Reporting interval** averages the gaps between the last ten reports in milliseconds. These three diagnostics update on the first report where applicable and then at most once per minute, without extra polling. Measurement values and error counters are independent of this limit.
+
+The **Diagnostic** section retains the reported thresholds, alarms and installed firmware.
 
 | Entity | Source | Meaning |
 | --- | --- | --- |
@@ -51,11 +55,15 @@ zha:
 4. Check the configuration and restart Home Assistant. On Home Assistant OS, use `ha core check && ha core restart`.
 5. Check the logs for import errors and wait for a meter report. If upgrading from the extended version, change any dashboard cards or automations that used **Grid frequency** to **AC frequency**.
 
-To roll back, move v2.2 out of the directory, restore the previous file and restart Home Assistant.
+To roll back, replace the quirk with [v2.2](https://github.com/sclgroup/Home-Assistant/releases/tag/v2.2) and restart Home Assistant. This does not undo settings saved on the meter.
 
 ### Telepítés
 
-A v2.2 a **Diagnostic** részen mutatja a túláram, a túlfeszültség és az alulfeszültség beállított küszöbértékeit. A határértékek csak olvashatók. Az **Alarm code** mellett az **Alarm description** szövegesen is jelzi a riasztásokat. A 8-as kód alulfeszültséget jelent, az érintett fázist a kód nem azonosítja. Az **Installed firmware** a telepített verziót mutatja, a **Firmware update** a frissítés állapotát.
+A v2.3-ban a **Configuration** részen állíthatod a túláram (1–63 A), a túlfeszültség (230–300 V) és az alulfeszültség (90–190 V) riasztási küszöbét. Várd meg a teljes DP17-jelentést, majd egyszerre egy értéket módosíts. A quirk írás előtt és után is lekéri a beállításokat. Időtúllépés esetén újabb próbálkozás előtt ellenőrizd a **Diagnostic** részen a mérő által visszajelzett értékeket. A korábbi quirk visszaállítása a mérőben mentett beállításokat nem vonja vissza.
+
+A **Refresh measurements** gombbal friss mérést kérhetsz. A meddő és a látszólagos teljesítmény fázisonként is elérhető. Az utolsó jelentés vételi ideje, a jelentésszám és az utolsó tíz jelentésből számolt átlagos időköz legfeljebb percenként frissül. A mérések és a hibaszámlálók ettől függetlenül frissülnek.
+
+A **Diagnostic** részen az **Alarm code** mellett az **Alarm description** szövegesen is jelzi a riasztásokat. A 8-as kód alulfeszültséget jelent, az érintett fázist a kód nem azonosítja. Az **Installed firmware** a telepített verziót mutatja, a **Firmware update** a frissítés állapotát.
 
 A javított változat a MOES ZM-3P63M háromfázisú fogyasztásmérőhöz készült. Telepítés előtt ellenőrizd a fenti két Zigbee-azonosítót.
 
@@ -73,7 +81,7 @@ A javított változat a MOES ZM-3P63M háromfázisú fogyasztásmérőhöz kész
 
 ### Contributors
 
-- [sclgroup](https://github.com/sclgroup) specified the changes, supplied device logs and verified the v2.2 threshold readings on a physical MOES ZM-3P63M in Home Assistant.
-- OpenAI ChatGPT (Codex) helped port the segmented Zigbee report handling to Python, implement the additional datapoint mappings, route DP49 to the standard AC frequency sensor, label the phases L1–L3 decode alarm and threshold data, add the firmware diagnostic and write the documentation.
+- [sclgroup](https://github.com/sclgroup) specified the changes, supplied device logs and tested v2.3 Preview 2 on a physical MOES ZM-3P63M in Home Assistant.
+- OpenAI ChatGPT (Codex) helped port the segmented Zigbee report handling to Python, implement the additional datapoint mappings, route DP49 to the standard AC frequency sensor, label the phases L1–L3, decode alarm and threshold data, implement threshold editing, manual refresh and diagnostics and write the documentation.
 
 Maintained by [sclgroup](https://github.com/sclgroup) as an independent community modification.
