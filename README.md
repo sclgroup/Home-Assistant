@@ -1,5 +1,9 @@
 # Home Assistant
 
+## Midea · Outdoor temperature sensors
+
+Temporary workaround for missing outdoor coil temperature and duplicate outdoor sensor names in Home Assistant Core. [Installation and rollback](midea/) · [Magyar útmutató](midea/#magyar-útmutató) · [Upstream PR #199235](https://github.com/home-assistant/core/pull/199235)
+
 ## MOES ZM-3P63M · ZHA quirk v2.3
 
 [Download Python file](https://raw.githubusercontent.com/sclgroup/Home-Assistant/main/custom_zha_quirks/moes_ts0601_3ph_meter_v2.py) · [View source](custom_zha_quirks/moes_ts0601_3ph_meter_v2.py) · [Magyar telepítési útmutató](#telepítés)
