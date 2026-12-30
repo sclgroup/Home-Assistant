@@ -2,7 +2,9 @@
 
 ## Midea · Outdoor temperature sensors
 
-Temporary workaround for missing outdoor coil temperature and duplicate outdoor sensor names in Home Assistant Core. [Installation and rollback](midea/) · [Magyar útmutató](midea/#magyar-útmutató) · [Upstream PR #199235](https://github.com/home-assistant/core/pull/199235)
+**Merged into Home Assistant Core’s `dev` branch on 30 December 2026** via [PR #199235](https://github.com/home-assistant/core/pull/199235). The fix adds outdoor coil temperature (T3) and distinguishes outdoor ambient temperature (T4) from the existing outdoor temperature sensor. Use the workaround only on affected versions.
+
+[Check your version and roll back](midea/) · [Magyar útmutató](midea/#magyar-útmutató)
 
 ## MOES ZM-3P63M · ZHA quirk v2.3
 
